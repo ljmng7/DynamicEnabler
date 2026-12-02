@@ -367,6 +367,8 @@ EPILOGUE = [0xA8C17BFD, 0xD65F03C0]  # ldp x29, x30, [sp], #16 ; ret
 # getter caves change those and pass stock rectangles through unchanged.
 
 PACIBSP = 0xD503237F
+PACIBSPPC = 0xDAC1A7FE
+FUNCTION_PROLOGUES = (PACIBSP, PACIBSPPC)
 STOCK_SENSOR_W = 59.0
 STOCK_MAX_W = 408.0     # widest island (compact and expanded) around the stock 59 pt sensor
 # The gap that the system reports between the two menu bar areas is slightly wider than the
@@ -400,13 +402,32 @@ VERIFIED_BUILDS = {
 }
 
 
-def arm64e_slice(fat, path="MenuBarAgent"):
-    nfat = struct.unpack(">I", fat[4:8])[0]
-    for i in range(nfat):
-        cpu, sub, off, size, _ = struct.unpack(">iiIII", fat[8 + 20 * i: 28 + 20 * i])
-        if cpu == 0x0100000C and (sub & 0xFF) == 2:
-            return fat[off: off + size]
-    fail(f"{path} has no arm64e slice.")
+def arm64e_slice(path):
+    """Reads the Mach-O slice macOS selects for this executable, including arm64e.x1."""
+    swift = r'''
+import Darwin
+typealias BestSlice = @convention(c) (
+    UnsafePointer<CChar>, @convention(block) (UnsafeRawPointer, UInt64, Int) -> Void
+) -> Int32
+let bestSlice = unsafeBitCast(dlsym(dlopen(nil, RTLD_NOW), "macho_best_slice"), to: BestSlice.self)
+let status = CommandLine.arguments[1].withCString { path in
+    bestSlice(path) { header, offset, size in
+        let cpu = header.load(fromByteOffset: 4, as: UInt32.self)
+        let subtype = header.load(fromByteOffset: 8, as: UInt32.self) & 0xffffff
+        print(offset, size, cpu, subtype)
+    }
+}
+exit(status)
+'''
+    output = run("xcrun", "swift", "-e", swift, path)
+    if output.returncode:
+        fail(f"Could not determine the executable slice for {path}: {output.stdout.strip()}")
+    offset, size, cpu, subtype = map(int, output.stdout.split())
+    if cpu != 0x0100000C or subtype not in (2, 12):
+        fail(f"The executable slice for {path} is not arm64e or arm64e.x1.")
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read(size)
 
 
 class SignatureError(Exception):
@@ -510,7 +531,7 @@ class MachO:
         return all(self.w(addr + 4 * i) & m == v for i, (v, m) in enumerate(masked))
 
     def function_start(self, addr):
-        while addr > self.t0 and self.w(addr) != PACIBSP:
+        while addr > self.t0 and self.w(addr) not in FUNCTION_PROLOGUES:
             addr -= 4
         return addr
 
@@ -576,11 +597,11 @@ def locate_sites(image):
                    (0x35000008, 0xFF00001F)]
     s.getter_a = one("sensor getter A", [
         a - 4 for a in m.find(PROLOGUE)
-        if m.w(a - 4) == PACIBSP and m.match(a + 8, getter_tail)
+        if m.w(a - 4) in FUNCTION_PROLOGUES and m.match(a + 8, getter_tail)
         and any(m.w(x) >> 26 == 0x25 and m.branch_target(x) == s.rect_init for x in range(a + 24, a + 48, 4))])
     s.getter_b = None
     for f in range(s.getter_a + 4, s.getter_a + 0x400, 4):
-        if m.w(f) == PACIBSP and any(m.w(x) == 0xAA1403F3 and m.match(x + 4, getter_tail[:1])
+        if m.w(f) in FUNCTION_PROLOGUES and any(m.w(x) == 0xAA1403F3 and m.match(x + 4, getter_tail[:1])
                                      for x in range(f + 4, f + 40, 4)):
             s.getter_b = f
             break
@@ -826,8 +847,7 @@ def multidisplay_patches(image, s, mode):
 def build_patches(layout, geometry, displays="main"):
     """Returns ([(address, original bytes, new bytes)], sites). geometry is the result of
     notch_geometry() or None; layouts other than "classic" require it."""
-    with open(MENUBARAGENT, "rb") as f:
-        image = arm64e_slice(f.read())
+    image = arm64e_slice(MENUBARAGENT)
     s = menubar_sites(image)
     cave0, cave1, cave2, cave3, cave4, cave5, cave6 = s.caves
 
@@ -954,10 +974,15 @@ def build_patches(layout, geometry, displays="main"):
 MENUBAR_LLDB = r'''
 import json, lldb
 def apply(debugger, command, result, internal_dict):
-    t = debugger.GetSelectedTarget(); p = t.GetProcess(); m = t.GetModuleAtIndex(0); e = lldb.SBError()
-    table = json.load(open(command.strip()))
+    t = debugger.GetSelectedTarget(); p = t.GetProcess(); e = lldb.SBError()
+    m = t.FindModule(t.GetExecutable())
+    payload = json.load(open(command.strip()))
+    actual_uuid = m.GetUUIDString()
+    if actual_uuid != payload["uuid"]:
+        print("Executable UUID mismatch: expected", payload["uuid"], "found", actual_uuid)
+        return
     todo = []
-    for a, o, n in table:
+    for a, o, n in payload["patches"]:
         la = m.ResolveFileAddress(a).GetLoadAddress(t)
         cur = p.ReadMemory(la, 4, e)
         if cur != bytes.fromhex(o) and cur != bytes.fromhex(n):
@@ -972,7 +997,7 @@ def __lldb_init_module(debugger, d):
 '''
 
 
-def patch_menubar(patches):
+def patch_menubar(patches, image_uuid):
     """Restarts MenuBarAgent and patches the new process before it reads its preferences."""
     pid = menubaragent_pid()
     if not pid:
@@ -984,7 +1009,7 @@ def patch_menubar(patches):
     table = os.path.join(workdir, "patches.json")
     module = os.path.join(workdir, "island_patch.py")
     with open(table, "w") as f:
-        json.dump([[a, o.hex(), n.hex()] for a, o, n in patches], f)
+        json.dump({"uuid": image_uuid, "patches": [[a, o.hex(), n.hex()] for a, o, n in patches]}, f)
     with open(module, "w") as f:
         f.write(MENUBAR_LLDB)
     cmd = ["xcrun", "lldb", "--batch", "-o", f"command script import {module}",
@@ -1728,8 +1753,7 @@ def extra_sites(key):
         _, path, widths, reg, _ = CLIENT_EXTRAS[key]
         sites = []
         try:
-            with open(path, "rb") as f:
-                m = MachO(arm64e_slice(f.read(), os.path.basename(path)))
+            m = MachO(arm64e_slice(path))
             for width in widths:
                 origs = mov_double(reg, width)
                 at = one(f"width {width:g}", m.find([int.from_bytes(bytes.fromhex(h), "little") for h in origs]))
@@ -1863,6 +1887,10 @@ def install(p, addrs, P):
         head = p.ReadMemory(fn, 16, e)
         if not head: continue
         already = head[:8] == TRAMPOLINE
+        if not already and P["lo"] > P["hi"]:
+            # Neutral parameters on a function that was never hooked: nothing to restore.
+            done += 1
+            continue
         if any(fn <= pc < fn + 16 for pc in pcs):
             # A thread is in the first 16 bytes. Never rewrite bytes that are executing; if the
             # function is already hooked it is still in place, so count it rather than failing.
@@ -2420,7 +2448,7 @@ def enable(layout, watch, restart_siri=False, displays="main", report=print):
     patch_clients(geometry[0] if geometry else 0.0, neutral=layout != "notch", report=report)
 
     report("Restarting and patching MenuBarAgent...")
-    success, output = patch_menubar(patches)
+    success, output = patch_menubar(patches, sites.uuid)
     if not success:
         restore()
         report(output[-2000:])
