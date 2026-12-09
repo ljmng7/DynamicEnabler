@@ -69,7 +69,7 @@ Requirements
     is shown on the main display; --displays all shows it on every active display and --displays
     secondary on every display except the main one (see "Multi-display patch").
     On any display other than the built-in one it keeps the stock ("classic") position. The background helper reapplies the patches when the built-in
-    display's resolution changes or the lid is opened or closed.
+    display's resolution changes, or when the lid is opened after the patches were applied with it closed.
   - SIP's debugging restriction lifted ("csrutil enable --without debug" in Recovery), or SIP
     fully disabled. lldb cannot attach to system processes otherwise.
   - The latest Xcode beta, or Command Line Tools that match macOS 27 (for lldb, clang and
@@ -2200,11 +2200,6 @@ def builtin_display_state():
     ids, count = (ctypes.c_uint32 * 16)(), ctypes.c_uint32(0)
     if cg.CGGetActiveDisplayList(16, ids, ctypes.byref(count)):
         return "unknown"
-    # No active display at all: the lid is closed with nothing attached and the Mac is asleep
-    # (or in a dark wake). Nothing is shown, so this is not a change worth restarting
-    # MenuBarAgent for, and on opening the lid the state matches the patches again.
-    if count.value == 0:
-        return "unknown"
     for i in range(count.value):
         if cg.CGDisplayIsBuiltin(ids[i]):
             r = cg.CGDisplayBounds(ids[i])
@@ -2269,9 +2264,12 @@ def run_watcher(mba_pid, layout, patch_widths, displays):
             note(f"Battery banners (ControlCenter, pid {pid}): {'patched' if ok else 'failed'}")
 
     def display_changed():
-        """True once a changed built-in display state has been seen on two checks in a row."""
+        """True once a changed built-in display state has been seen on two checks in a row.
+        A closed lid (no built-in display, whatever else is active) is not a change: the notch
+        patches leave every other display at the stock position, and reapplying would switch to
+        "classic" until the lid is opened and the patches are reapplied once more."""
         state = builtin_display_state()
-        if state == "unknown" or state == display[0]:
+        if state in ("unknown", None) or state == display[0]:
             display[1] = None
             return False
         if state != display[1]:
